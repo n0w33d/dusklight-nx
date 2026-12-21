@@ -33,9 +33,6 @@ env:
   NXVK_REPO: PalindromicBreadLoaf/nxvk
 
 jobs:
-  # ===========================================================================
-  # JOB 1: Check Latest TwilitRealm Release & Merge onto souldbminerr Switch Port
-  # ===========================================================================
   prepare-and-build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -56,7 +53,7 @@ jobs:
             UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
           fi
 
-          MONTH_STAMP=$(date -u +"%Y%m")
+          MONTH_STAMP=$(date -u +"%Y%m%d")
           CLEAN_TAG=$(echo "${UPSTREAM_TAG}" | tr '/' '-')
           RELEASE_TAG="nx-${CLEAN_TAG}"
 
@@ -69,7 +66,6 @@ jobs:
             exit 0
           fi
 
-          # If re-running manually on the same tag, append date stamp if tag already exists
           if [ "${EXISTING}" -gt 0 ]; then
             RELEASE_TAG="nx-${CLEAN_TAG}-${MONTH_STAMP}"
           fi
@@ -102,14 +98,11 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global protocol.file.allow always
 
-          # Save our Switch-only workflow so it overwrites all upstream desktop/mobile workflows
           cp fork-self/.github/workflows/build.yml /tmp/switch-only-build.yml
 
-          # Clone souldbminerr/dusklight-nx as the verified Switch hardware base
           git clone "https://github.com/${NX_PORT_REPO}.git" src-nx
           cd src-nx
 
-          # Fetch TwilitRealm/dusklight with --force on tags to prevent v2.0.0 tag clobber error
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch upstream --tags --force --prune
           git fetch upstream main --force
@@ -133,18 +126,29 @@ jobs:
 
             HARD_CONFLICTS=""
             for FILE in ${CONFLICTS}; do
+              IS_SUBMODULE=$(git ls-files -u -- "${FILE}" | awk '$1 == "160000" {print "yes"; exit}')
               case "${FILE}" in
-                # Always keep souldbminerr's Switch aurora-switch submodule, Switch platform layer, and Switch CMake presets
+                # Keep souldbminerr's Switch aurora-switch submodule, Switch platform layer, and Switch CMake presets
                 extern/aurora|.gitmodules|platforms/*|cmake/*|CMakePresets.json|README.md|.gitignore)
                   echo "  [KEEP SWITCH PORT] ${FILE}"
-                  git checkout --ours -- "${FILE}"
-                  git add "${FILE}"
+                  if [ "${IS_SUBMODULE}" = "yes" ]; then
+                    SUB_SHA=$(git rev-parse "HEAD:${FILE}")
+                    git update-index --cacheinfo "160000,${SUB_SHA},${FILE}"
+                  else
+                    git checkout --ours -- "${FILE}"
+                    git add -- "${FILE}"
+                  fi
                   ;;
                 # Submodule pointers for upstream mods/borealis -> take latest TwilitRealm
                 mods/*|extern/borealis)
                   echo "  [TAKE UPSTREAM SUBMODULE] ${FILE}"
-                  git checkout --theirs -- "${FILE}"
-                  git add "${FILE}"
+                  if [ "${IS_SUBMODULE}" = "yes" ]; then
+                    SUB_SHA=$(git rev-parse "MERGE_HEAD:${FILE}")
+                    git update-index --cacheinfo "160000,${SUB_SHA},${FILE}"
+                  else
+                    git checkout --theirs -- "${FILE}"
+                    git add -- "${FILE}"
+                  fi
                   ;;
                 *)
                   HARD_CONFLICTS="${HARD_CONFLICTS} ${FILE}"
@@ -161,12 +165,13 @@ jobs:
             fi
           fi
 
-          # Remove ALL upstream GitHub workflows and install ONLY our Switch workflow
-          rm -rf .github/workflows/*
+          # Remove ALL upstream desktop/mobile workflows and stage ONLY our Switch workflow
+          git rm -rf --ignore-unmatch .github/workflows
+          rm -rf .github/workflows
           mkdir -p .github/workflows
           cp /tmp/switch-only-build.yml .github/workflows/build.yml
+          git add .github/workflows/build.yml
 
-          git add -A
           git commit -m "chore(switch): auto-sync ${UPSTREAM_REPO}@${UPSTREAM_TAG} with Switch hardware layer" || true
 
           # Initialize Switch-required submodules (souldbminerr/aurora-switch + encounter/borealis)
@@ -175,7 +180,7 @@ jobs:
           git submodule update --init --recursive --jobs 4 extern/aurora extern/borealis
 
       # =========================================================================
-      # STEP A: Build or Restore Cached NXVK (libnvk.a + libnvk_support.a + Mesa generated headers)
+      # STEP A: Build or Restore Cached NXVK (libnvk.a + libnvk_support.a + headers)
       # =========================================================================
       - name: Get latest NXVK commit SHA for cache key
         if: steps.check.outputs.should_build == 'true'
@@ -190,26 +195,27 @@ jobs:
         uses: actions/cache@v4
         with:
           path: nxvk-bundle
-          key: nxvk-switch-v1-${{ steps.nxvk-sha.outputs.sha }}
+          key: nxvk-switch-v2-${{ steps.nxvk-sha.outputs.sha }}
           restore-keys: |
-            nxvk-switch-v1-
+            nxvk-switch-v2-
 
-      - name: Build NXVK (PalindromicBreadLoaf/nxvk) via official Docker toolchain if not cached
+      - name: Build NXVK (PalindromicBreadLoaf/nxvk) inside official NXVK Docker image if not cached
         if: steps.check.outputs.should_build == 'true' && (steps.cache-nxvk.outputs.cache-hit != 'true' || inputs.rebuild_nxvk == true)
         run: |
           git clone --depth 1 "https://github.com/${NXVK_REPO}.git" /tmp/nxvk
           cd /tmp/nxvk
 
-          # Build NXVK's official Switch cross-compilation image (includes Rust nightly build-std + devkitA64 + Meson)
           docker build -t nxvk switch/docker
 
-          # Run NXVK's official Makefile using docker instead of podman
-          make CONTAINER=docker IMAGE=nxvk package
+          # Run inside the nxvk container with CONTAINER= empty so devkitA64 ar & Rust sysroot run natively
+          docker run --rm \
+            -v "/tmp/nxvk:/work" \
+            -w /work \
+            nxvk \
+            make CONTAINER= package
 
-          # Stage everything Dusklight-NX's FindNXVK.cmake and switch_nvk_dispatch.cpp require:
-          # 1) pkg/lib/{libnvk.a, libnvk_support.a, pkgconfig/nxvk.pc}
-          # 2) include/{vulkan, vk_video}
-          # 3) generated headers in cross/src/vulkan/{util, runtime, wsi}
+          sudo chown -R "$(id -u):$(id -g)" /tmp/nxvk
+
           rm -rf "$GITHUB_WORKSPACE/nxvk-bundle"
           mkdir -p "$GITHUB_WORKSPACE/nxvk-bundle/portlibs/lib"
           mkdir -p "$GITHUB_WORKSPACE/nxvk-bundle/portlibs/include"
@@ -225,30 +231,37 @@ jobs:
           cp -a switch/build/cross/src/vulkan/runtime/*.h "$GITHUB_WORKSPACE/nxvk-bundle/generated/src/vulkan/runtime/" || true
           cp -a switch/build/cross/src/vulkan/wsi/*.h "$GITHUB_WORKSPACE/nxvk-bundle/generated/src/vulkan/wsi/"
 
-          # Clean /tmp/nxvk to reclaim disk space before Dusklight build
           sudo rm -rf /tmp/nxvk
           docker rmi nxvk || true
 
       # =========================================================================
       # STEP B: Fetch Exact Pinned Dawn Source Tree + Dependencies for Switch Patching
       # =========================================================================
-      - name: Fetch pinned encounter/dawn commit & dependencies for Switch NWindow patching
+      - name: Fetch pinned Dawn commit & dependencies for Switch NWindow patching
         if: steps.check.outputs.should_build == 'true'
         run: |
-          # Extract exact AURORA_DAWN_REF pinned by souldbminerr/aurora-switch
-          DAWN_REF=$(sed -n 's/.*_aurora_dependency_version(AURORA_DAWN_REF "\([^"]*\)".*/\1/p' \
-            src-nx/extern/aurora/cmake/AuroraDependencyVersions.cmake | head -n 1)
+          DAWN_REF=$(python3 -c '
+          import re, pathlib
+          txt = pathlib.Path("src-nx/extern/aurora/cmake/AuroraDependencyVersions.cmake").read_text()
+          m = re.search(r"AURORA_DAWN_REF\s+\"?([0-9a-fA-F]{40})\"?", txt)
+          print(m.group(1) if m else "")
+          ')
           echo "Resolved AURORA_DAWN_REF=${DAWN_REF}"
 
           mkdir -p dawn-src
           cd dawn-src
           git init
-          git remote add origin https://github.com/encounter/dawn.git
-          git fetch --depth 1 origin "${DAWN_REF}"
-          git checkout FETCH_HEAD
+          for DAWN_URL in \
+            "https://github.com/encounter/dawn.git" \
+            "https://dawn.googlesource.com/dawn" \
+            "https://github.com/google/dawn.git"; do
+            if git fetch --depth 1 "${DAWN_URL}" "${DAWN_REF}"; then
+              git checkout FETCH_HEAD
+              break
+            fi
+          done
 
-          # Populate Dawn third_party dependencies (abseil-cpp, spirv-headers, vulkan-headers, etc.)
-          python3 tools/fetch_dawn_dependencies.py --use-test-deps=false || python3 tools/fetch_dawn_dependencies.py
+          python3 tools/fetch_dawn_dependencies.py
 
       # =========================================================================
       # STEP C: Cross-Compile Dusklight-NX Inside devkitpro/devkita64 Container
@@ -258,10 +271,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ccache-dir
-          key: dusklight-nx-ccache-v1-${{ steps.check.outputs.upstream_tag }}-${{ github.run_id }}
+          key: dusklight-nx-ccache-v2-${{ steps.check.outputs.upstream_tag }}-${{ github.run_id }}
           restore-keys: |
-            dusklight-nx-ccache-v1-${{ steps.check.outputs.upstream_tag }}-
-            dusklight-nx-ccache-v1-
+            dusklight-nx-ccache-v2-${{ steps.check.outputs.upstream_tag }}-
+            dusklight-nx-ccache-v2-
 
       - name: Compile Dusklight-NX (.nro) inside devkitPro devkitA64
         if: steps.check.outputs.should_build == 'true'
@@ -274,21 +287,21 @@ jobs:
             -e DEVKITA64=/opt/devkitpro/devkitA64 \
             -e CCACHE_DIR=/work/ccache-dir \
             -e CCACHE_MAXSIZE=3G \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             devkitpro/devkita64:latest \
             bash -exc '
+              trap "chown -R ${HOST_UID}:${HOST_GID} /work/ccache-dir /work/src-nx || true" EXIT
               export PATH="/usr/local/bin:/opt/devkitpro/portlibs/switch/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:${PATH}"
               git config --global --add safe.directory "*"
 
-              # 1. Install host build tools (GNU patch is mandatory for Dawn/SDL3/Tracy/Abseil Switch patches!)
               apt-get update && apt-get install -y --no-install-recommends \
                 patch cmake ninja-build python3 python3-pip python3-jinja2 python3-markupsafe \
                 pkg-config git curl ca-certificates xz-utils bzip2 ccache
 
-              # Ensure CMake >= 3.25 for CMakePresets.json
               python3 -m pip install --break-system-packages --upgrade cmake ninja || \
                 python3 -m pip install --upgrade cmake ninja || true
 
-              # 2. Upgrade devkitPro & install Switch portlibs required by platforms/switch/CMakeLists.txt
               dkp-pacman -Syu --noconfirm
               dkp-pacman -S --noconfirm --needed \
                 switch-dev \
@@ -306,7 +319,6 @@ jobs:
                 switch-mesa \
                 switch-curl
 
-              # 3. Cross-compile static libzstd.a into /opt/devkitpro/portlibs/switch if not in dkp-libs
               if [ ! -f /opt/devkitpro/portlibs/switch/lib/libzstd.a ]; then
                 echo "Cross-compiling static libzstd.a for Switch..."
                 curl -fsSL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz -o /tmp/zstd.tar.gz
@@ -325,16 +337,9 @@ jobs:
                 rm -rf /tmp/zstd*
               fi
 
-              # 4. Install staged NXVK (libnvk.a, libnvk_support.a, Vulkan headers) into portlibs/switch
-              #    Note: copy without overwriting switch-mesa EGL headers needed by SDL3-switch
               cp -a /work/nxvk-bundle/portlibs/lib/. /opt/devkitpro/portlibs/switch/lib/
               cp -a /work/nxvk-bundle/portlibs/include/. /opt/devkitpro/portlibs/switch/include/
 
-              # 5. Configure using souldbminerr exact preset: switch-devkitA64-release
-              #    - Override hardcoded Windows D:/l4t/nxvk/switch/build/cross with our generated headers
-              #    - Provide Dawn source dir so ApplyDawnSwitchPatch.cmake applies VK_NN_vi_surface
-              #    - Force AURORA_DAWN_PROVIDER=vendor so Aurora builds our Switch-patched Dawn
-              #    - Add -Wno-error for GCC 16 compatibility
               cmake --preset switch-devkitA64-release \
                 -DAURORA_DAWN_PROVIDER=vendor \
                 -DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src \
@@ -345,7 +350,6 @@ jobs:
                 -DCMAKE_C_FLAGS="-Wno-error -Wno-deprecated-declarations" \
                 -DCMAKE_CXX_FLAGS="-Wno-error -Wno-deprecated-declarations -Wno-changes-meaning -Wno-template-id-cdtor"
 
-              # 6. Build dusklight + dusklight_nro targets
               cmake --build --preset switch-devkitA64-release --parallel "$(nproc)"
             '
 
@@ -387,7 +391,6 @@ jobs:
           2. Place your legally dumped GameCube or Wii Twilight Princess disc image
              (.rvz, .iso, .gcm, .gcz, .ciso, .wbfs, or .wia) inside:
              sdmc:/switch/dusklight/
-             (It will be auto-detected on launch; no file picker needed!)
           3. Launch Homebrew Menu via ATMOSPHERE TITLE TAKEOVER
              (Hold R while launching any installed Switch game).
              DO NOT use Album / Applet Mode — Dawn & NXVK require full Title RAM.
