@@ -128,7 +128,6 @@ jobs:
             for FILE in ${CONFLICTS}; do
               IS_SUBMODULE=$(git ls-files -u -- "${FILE}" | awk '$1 == "160000" {print "yes"; exit}')
               case "${FILE}" in
-                # Keep souldbminerr's Switch aurora-switch submodule, Switch platform layer, and Switch CMake presets
                 extern/aurora|.gitmodules|platforms/*|cmake/*|CMakePresets.json|README.md|.gitignore)
                   echo "  [KEEP SWITCH PORT] ${FILE}"
                   if [ "${IS_SUBMODULE}" = "yes" ]; then
@@ -139,7 +138,6 @@ jobs:
                     git add -- "${FILE}"
                   fi
                   ;;
-                # Submodule pointers for upstream mods/borealis -> take latest TwilitRealm
                 mods/*|extern/borealis)
                   echo "  [TAKE UPSTREAM SUBMODULE] ${FILE}"
                   if [ "${IS_SUBMODULE}" = "yes" ]; then
@@ -165,7 +163,6 @@ jobs:
             fi
           fi
 
-          # Remove ALL upstream desktop/mobile workflows and stage ONLY our Switch workflow
           git rm -rf --ignore-unmatch .github/workflows
           rm -rf .github/workflows
           mkdir -p .github/workflows
@@ -174,7 +171,6 @@ jobs:
 
           git commit -m "chore(switch): auto-sync ${UPSTREAM_REPO}@${UPSTREAM_TAG} with Switch hardware layer" || true
 
-          # Initialize Switch-required submodules (souldbminerr/aurora-switch + encounter/borealis)
           sed -i 's|git@github.com:|https://github.com/|g' .gitmodules
           git submodule sync --recursive
           git submodule update --init --recursive --jobs 4 extern/aurora extern/borealis
@@ -207,7 +203,6 @@ jobs:
 
           docker build -t nxvk switch/docker
 
-          # Run inside the nxvk container with CONTAINER= empty so devkitA64 ar & Rust sysroot run natively
           docker run --rm \
             -v "/tmp/nxvk:/work" \
             -w /work \
@@ -291,64 +286,98 @@ jobs:
             -e HOST_GID="$(id -g)" \
             devkitpro/devkita64:latest \
             bash -exc '
-              trap "chown -R ${HOST_UID}:${HOST_GID} /work/ccache-dir /work/src-nx || true" EXIT
+              trap "chown -R ${HOST_UID}:${HOST_GID} /work/ccache-dir /work/src-nx /work/dawn-src || true" EXIT
               export PATH="/usr/local/bin:/opt/devkitpro/portlibs/switch/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:${PATH}"
               git config --global --add safe.directory "*"
 
+              # 1. Host tools (CMake 3.31.6 and Ninja 1.11.1 are pre-installed in devkita64:latest)
               apt-get update && apt-get install -y --no-install-recommends \
-                patch cmake ninja-build python3 python3-pip python3-jinja2 python3-markupsafe \
+                patch cmake ninja-build python3 python3-jinja2 python3-markupsafe \
                 pkg-config git curl ca-certificates xz-utils bzip2 ccache
 
-              python3 -m pip install --break-system-packages --upgrade cmake ninja || \
-                python3 -m pip install --upgrade cmake ninja || true
-
+              # 2. Upgrade devkitPro & install only verified existing packages from dkp-pacman -Slq
               dkp-pacman -Syu --noconfirm
-              dkp-pacman -S --noconfirm --needed \
-                switch-dev \
-                libnx \
-                switch-cmake \
-                devkita64-cmake \
-                switch-pkg-config \
-                switch-zlib \
-                switch-bzip2 \
-                switch-xz \
-                switch-freetype \
-                switch-harfbuzz \
-                switch-libpng \
-                switch-expat \
-                switch-mesa \
-                switch-curl
+              AVAILABLE=$(dkp-pacman -Slq)
+              TO_INSTALL=""
+              for PKG in \
+                switch-dev libnx switch-cmake devkita64-cmake switch-pkg-config \
+                switch-zlib switch-bzip2 switch-liblzma switch-xz \
+                switch-zstd switch-libzstd \
+                switch-expat switch-libexpat \
+                switch-freetype switch-harfbuzz switch-libpng switch-mesa switch-curl \
+                switch-libjpeg-turbo switch-libogg switch-opus switch-sqlite; do
+                if echo "${AVAILABLE}" | grep -qx "${PKG}"; then
+                  TO_INSTALL="${TO_INSTALL} ${PKG}"
+                fi
+              done
+              dkp-pacman -S --noconfirm --needed ${TO_INSTALL}
 
-              if [ ! -f /opt/devkitpro/portlibs/switch/lib/libzstd.a ]; then
-                echo "Cross-compiling static libzstd.a for Switch..."
+              TOOLCHAIN=/work/src-nx/platforms/switch/cmake/DevkitA64Libnx.cmake
+              PORTLIBS=/opt/devkitpro/portlibs/switch
+
+              # 3a. Fallback cross-compile static libzstd.a if not provided by dkp-pacman
+              if [ ! -f "${PORTLIBS}/lib/libzstd.a" ]; then
                 curl -fsSL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz -o /tmp/zstd.tar.gz
                 tar -xzf /tmp/zstd.tar.gz -C /tmp
                 cmake -G Ninja -S /tmp/zstd-1.5.6/build/cmake -B /tmp/zstd-build \
-                  -DCMAKE_TOOLCHAIN_FILE=/work/src-nx/platforms/switch/cmake/DevkitA64Libnx.cmake \
+                  -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
                   -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_INSTALL_PREFIX=/opt/devkitpro/portlibs/switch \
-                  -DZSTD_BUILD_PROGRAMS=OFF \
-                  -DZSTD_BUILD_SHARED=OFF \
-                  -DZSTD_BUILD_STATIC=ON \
-                  -DZSTD_BUILD_TESTS=OFF \
-                  -DZSTD_MULTITHREAD_SUPPORT=ON
+                  -DCMAKE_INSTALL_PREFIX="${PORTLIBS}" \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_TESTS=OFF
                 cmake --build /tmp/zstd-build --parallel "$(nproc)"
                 cmake --install /tmp/zstd-build
                 rm -rf /tmp/zstd*
               fi
 
-              cp -a /work/nxvk-bundle/portlibs/lib/. /opt/devkitpro/portlibs/switch/lib/
-              cp -a /work/nxvk-bundle/portlibs/include/. /opt/devkitpro/portlibs/switch/include/
+              # 3b. Fallback cross-compile static liblzma.a if not provided by dkp-pacman
+              if [ ! -f "${PORTLIBS}/lib/liblzma.a" ]; then
+                curl -fsSL https://github.com/tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz -o /tmp/xz.tar.gz
+                tar -xzf /tmp/xz.tar.gz -C /tmp
+                cmake -G Ninja -S /tmp/xz-5.6.3 -B /tmp/xz-build \
+                  -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_INSTALL_PREFIX="${PORTLIBS}" \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+                  -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF
+                cmake --build /tmp/xz-build --parallel "$(nproc)"
+                cmake --install /tmp/xz-build
+                rm -rf /tmp/xz*
+              fi
 
+              # 3c. Fallback cross-compile static libexpat.a (required by NXVK xmlconfig) if not provided by dkp-pacman
+              if [ ! -f "${PORTLIBS}/lib/libexpat.a" ]; then
+                curl -fsSL https://github.com/libexpat/libexpat/releases/download/R_2_6_4/expat-2.6.4.tar.gz -o /tmp/expat.tar.gz
+                tar -xzf /tmp/expat.tar.gz -C /tmp
+                cmake -G Ninja -S /tmp/expat-2.6.4/expat -B /tmp/expat-build \
+                  -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_INSTALL_PREFIX="${PORTLIBS}" \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF
+                cmake --build /tmp/expat-build --parallel "$(nproc)"
+                cmake --install /tmp/expat-build
+                rm -rf /tmp/expat*
+              fi
+
+              # 4. Stage cached NXVK into /opt/devkitpro/portlibs/switch
+              cp -a /work/nxvk-bundle/portlibs/lib/. "${PORTLIBS}/lib/"
+              cp -a /work/nxvk-bundle/portlibs/include/. "${PORTLIBS}/include/"
+
+              # 5. Configure & Compile Dusklight-NX using souldbminerr preset (preserving all optimization flags)
               cmake --preset switch-devkitA64-release \
                 -DAURORA_DAWN_PROVIDER=vendor \
                 -DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src \
                 -DNXVK_GENERATED_DIR=/work/nxvk-bundle/generated \
                 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF \
+                -DDAWN_WERROR=OFF \
                 -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-                -DCMAKE_C_FLAGS="-Wno-error -Wno-deprecated-declarations" \
-                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-deprecated-declarations -Wno-changes-meaning -Wno-template-id-cdtor"
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
               cmake --build --preset switch-devkitA64-release --parallel "$(nproc)"
             '
