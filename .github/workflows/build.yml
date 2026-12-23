@@ -50,17 +50,17 @@ jobs:
           if [ -n "${{ inputs.upstream_ref }}" ]; then
             UPSTREAM_TAG="${{ inputs.upstream_ref }}"
           else
-            UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+            UPSTREAM_TAG=\$(gh api "repos/\${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
           fi
 
           MONTH_STAMP=$(date -u +"%Y%m%d")
-          CLEAN_TAG=$(echo "${UPSTREAM_TAG}" | tr '/' '-')
+          CLEAN_TAG=\$(echo "\${UPSTREAM_TAG}" | tr '/' '-')
           RELEASE_TAG="nx-${CLEAN_TAG}"
 
-          EXISTING=$(gh api "repos/${{ github.repository }}/releases" \
-            --jq "[.[] | select(.tag_name == \"${RELEASE_TAG}\" or (.tag_name | startswith(\"${RELEASE_TAG}-\")))] | length" 2>/dev/null || echo "0")
+          EXISTING=\$(gh api "repos/\${{ github.repository }}/releases" \
+            --jq "[.[] | select(.tag_name == \"\${RELEASE_TAG}\" or (.tag_name | startswith(\"\${RELEASE_TAG}-\")))] | length" 2>/dev/null || echo "0")
 
-          if [ "${EXISTING}" -gt 0 ] && [ "${{ inputs.force_release }}" != "true" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "\${EXISTING}" -gt 0 ] && [ "\${{ inputs.force_release }}" != "true" ] && [ "${{ github.event_name }}" = "schedule" ]; then
             echo "Switch release for ${UPSTREAM_TAG} already exists. Skipping."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -70,11 +70,11 @@ jobs:
             RELEASE_TAG="nx-${CLEAN_TAG}-${MONTH_STAMP}"
           fi
 
-          NOTES=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_TAG}" --jq '.body' 2>/dev/null | head -c 3500 || echo "Synced with ${UPSTREAM_REPO}@${UPSTREAM_TAG}")
+          NOTES=\$(gh api "repos/\${UPSTREAM_REPO}/releases/tags/\${UPSTREAM_TAG}" --jq '.body' 2>/dev/null | head -c 3500 || echo "Synced with \${UPSTREAM_REPO}@${UPSTREAM_TAG}")
 
           echo "should_build=true" >> "$GITHUB_OUTPUT"
-          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=\${UPSTREAM_TAG}" >> "\$GITHUB_OUTPUT"
+          echo "release_tag=\${RELEASE_TAG}" >> "\$GITHUB_OUTPUT"
           {
             echo "changelog<<EOF_CHANGELOG"
             echo "${NOTES}"
@@ -126,12 +126,12 @@ jobs:
 
             HARD_CONFLICTS=""
             for FILE in ${CONFLICTS}; do
-              IS_SUBMODULE=$(git ls-files -u -- "${FILE}" | awk '$1 == "160000" {print "yes"; exit}')
+              IS_SUBMODULE=\$(git ls-files -u -- "\${FILE}" | awk '\$1 == "160000" {print "yes"; exit}')
               case "${FILE}" in
                 extern/aurora|.gitmodules|platforms/*|cmake/*|CMakePresets.json|README.md|.gitignore)
                   echo "  [KEEP SWITCH PORT] ${FILE}"
                   if [ "${IS_SUBMODULE}" = "yes" ]; then
-                    SUB_SHA=$(git rev-parse "HEAD:${FILE}")
+                    SUB_SHA=\$(git rev-parse "HEAD:\${FILE}")
                     git update-index --cacheinfo "160000,${SUB_SHA},${FILE}"
                   else
                     git checkout --ours -- "${FILE}"
@@ -141,7 +141,7 @@ jobs:
                 mods/*|extern/borealis)
                   echo "  [TAKE UPSTREAM SUBMODULE] ${FILE}"
                   if [ "${IS_SUBMODULE}" = "yes" ]; then
-                    SUB_SHA=$(git rev-parse "MERGE_HEAD:${FILE}")
+                    SUB_SHA=\$(git rev-parse "MERGE_HEAD:\${FILE}")
                     git update-index --cacheinfo "160000,${SUB_SHA},${FILE}"
                   else
                     git checkout --theirs -- "${FILE}"
@@ -182,8 +182,8 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         id: nxvk-sha
         run: |
-          SHA=$(git ls-remote "https://github.com/${NXVK_REPO}.git" HEAD | awk '{print $1}')
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          SHA=\$(git ls-remote "https://github.com/\${NXVK_REPO}.git" HEAD | awk '{print \$1}')
+          echo "sha=\${SHA}" >> "\$GITHUB_OUTPUT"
 
       - name: Restore cached NXVK package & generated dispatch headers
         if: steps.check.outputs.should_build == 'true' && inputs.rebuild_nxvk != true
@@ -230,7 +230,7 @@ jobs:
           docker rmi nxvk || true
 
       # =========================================================================
-      # STEP B: Fetch Exact Pinned Dawn Source Tree + Dependencies for Switch Patching
+      # STEP B: Fetch & Hard Reset Dawn Source Tree for Clean Patching
       # =========================================================================
       - name: Fetch pinned Dawn commit & dependencies for Switch NWindow patching
         if: steps.check.outputs.should_build == 'true'
@@ -245,28 +245,26 @@ jobs:
 
           mkdir -p dawn-src
           cd dawn-src
-          git init
-          for DAWN_URL in \
-            "https://github.com/encounter/dawn.git" \
-            "https://dawn.googlesource.com/dawn" \
-            "https://github.com/google/dawn.git"; do
-            if git fetch --depth 1 "${DAWN_URL}" "${DAWN_REF}"; then
-              git checkout FETCH_HEAD
-              break
-            fi
-          done
+          if [ ! -d .git ]; then
+            git init
+            git remote add origin https://github.com/encounter/dawn.git
+          fi
+          git fetch --depth 1 origin "\${DAWN_REF}" || git fetch origin "\${DAWN_REF}"
+          git checkout -f FETCH_HEAD
+          git reset --hard FETCH_HEAD
+          git clean -fdx
 
           python3 tools/fetch_dawn_dependencies.py
 
       # =========================================================================
-      # STEP C: Cross-Compile Dusklight-NX Inside devkitpro/devkita64 Container
+      # STEP C: Cross-Compile Dusklight-NX Inside devkitPro devkitA64 Container
       # =========================================================================
       - name: Restore ccache for Dusklight-NX C++20/Dawn compilation
         if: steps.check.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: ccache-dir
-          key: dusklight-nx-ccache-v2-${{ steps.check.outputs.upstream_tag }}-${{ github.run_id }}
+          key: dusklight-nx-ccache-v2-\${{ steps.check.outputs.upstream_tag }}-\${{ github.run_id }}
           restore-keys: |
             dusklight-nx-ccache-v2-${{ steps.check.outputs.upstream_tag }}-
             dusklight-nx-ccache-v2-
@@ -290,7 +288,7 @@ jobs:
               export PATH="/usr/local/bin:/opt/devkitpro/portlibs/switch/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:${PATH}"
               git config --global --add safe.directory "*"
 
-              # 1. Host tools (CMake 3.31.6 and Ninja 1.11.1 are pre-installed in devkita64:latest)
+              # 1. Host tools
               apt-get update && apt-get install -y --no-install-recommends \
                 patch cmake ninja-build python3 python3-jinja2 python3-markupsafe \
                 pkg-config git curl ca-certificates xz-utils bzip2 ccache
@@ -306,7 +304,7 @@ jobs:
                 switch-expat switch-libexpat \
                 switch-freetype switch-harfbuzz switch-libpng switch-mesa switch-curl \
                 switch-libjpeg-turbo switch-libogg switch-opus switch-sqlite; do
-                if echo "${AVAILABLE}" | grep -qx "${PKG}"; then
+                if echo "\${AVAILABLE}" | grep -qx "\${PKG}"; then
                   TO_INSTALL="${TO_INSTALL} ${PKG}"
                 fi
               done
@@ -368,7 +366,7 @@ jobs:
               cp -a /work/nxvk-bundle/portlibs/lib/. "${PORTLIBS}/lib/"
               cp -a /work/nxvk-bundle/portlibs/include/. "${PORTLIBS}/include/"
 
-              # 5. Configure & Compile Dusklight-NX using souldbminerr preset (preserving all optimization flags)
+              # 5. Configure & Compile Dusklight-NX using souldbminerr preset
               cmake --preset switch-devkitA64-release \
                 -DAURORA_DAWN_PROVIDER=vendor \
                 -DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src \
@@ -390,81 +388,4 @@ jobs:
           path: |
             src-nx/build/switch-devkitA64-release/CMakeFiles/*.log
             src-nx/build/switch-devkitA64-release/CMakeFiles/*.yaml
-          if-no-files-found: ignore
-
-      # =========================================================================
-      # STEP D: Package Switch SD-Card ZIP + Overwrite main + Publish Release
-      # =========================================================================
-      - name: Package Atmosphère SD-Card Bundle (dusklight.nro + zip)
-        if: steps.check.outputs.should_build == 'true'
-        env:
-          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
-          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
-        run: |
-          NRO_FILE=$(find src-nx/build/switch-devkitA64-release -type f -name "*.nro" | head -n 1)
-          if [ -z "${NRO_FILE}" ] || [ ! -f "${NRO_FILE}" ]; then
-            echo "ERROR: dusklight.nro was not found in build output!"
-            find src-nx/build/switch-devkitA64-release -maxdepth 3
-            exit 1
-          fi
-
-          mkdir -p dist/switch/dusklight
-          cp "${NRO_FILE}" dist/switch/dusklight/dusklight.nro
-          cp "${NRO_FILE}" dusklight.nro
-
-          cat <<EOF > dist/switch/dusklight/README_SWITCH.txt
-          Dusklight-NX (${RELEASE_TAG}) — Synced to ${UPSTREAM_REPO} ${UPSTREAM_TAG}
-          =========================================================================
-          1. Extract the 'switch' folder to the root of your modded Switch microSD card:
-             sdmc:/switch/dusklight/dusklight.nro
-          2. Place your legally dumped GameCube or Wii Twilight Princess disc image
-             (.rvz, .iso, .gcm, .gcz, .ciso, .wbfs, or .wia) inside:
-             sdmc:/switch/dusklight/
-          3. Launch Homebrew Menu via ATMOSPHERE TITLE TAKEOVER
-             (Hold R while launching any installed Switch game).
-             DO NOT use Album / Applet Mode — Dawn & NXVK require full Title RAM.
-          EOF
-
-          (cd dist && zip -r "../Dusklight-NX-${RELEASE_TAG}-Switch.zip" switch/)
-          sha256sum "Dusklight-NX-${RELEASE_TAG}-Switch.zip" dusklight.nro > SHA256SUMS.txt
-
-      - name: Overwrite main branch with verified Switch-patched source tree
-        if: steps.check.outputs.should_build == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
-          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
-        run: |
-          cd src-nx
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git push --force origin HEAD:refs/heads/main
-          git tag -fa "${RELEASE_TAG}" -m "Dusklight-NX Switch build synced to ${UPSTREAM_REPO}@${UPSTREAM_TAG}"
-          git push --force origin "refs/tags/${RELEASE_TAG}"
-
-      - name: Publish GitHub Release
-        if: steps.check.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.check.outputs.release_tag }}
-          name: "Dusklight-NX ${{ steps.check.outputs.upstream_tag }} (Nintendo Switch Build)"
-          files: |
-            Dusklight-NX-*.zip
-            dusklight.nro
-            SHA256SUMS.txt
-          body: |
-            ## 🎮 Dusklight-NX Automated Nintendo Switch Release
-            - **Upstream Engine:** `${{ env.UPSTREAM_REPO }}@${{ steps.check.outputs.upstream_tag }}`
-            - **Switch Hardware Layer:** `${{ env.NX_PORT_REPO }}` + `souldbminerr/aurora-switch` + `${{ env.NXVK_REPO }}`
-            - **Features Included:**
-              - Native 720p Handheld / 1080p Docked auto-switching + SaltyNX / ReverseNX-RT support
-              - Compressed disc reader with 128 MB LRU cache (`.rvz`, `.gcz`, `.wia`, `.wbfs`, `.ciso`, `.iso`, `.gcm`)
-              - 48 kHz Horizon `audren` audio + Cortex-A57 core pinning & SIMD vectorization
-              - Fast/Fancy frame interpolation quality toggle & Max Anisotropy controls
-
-            ### 📦 Modded Switch Installation
-            1. Extract **`Dusklight-NX-${{ steps.check.outputs.release_tag }}-Switch.zip`** to the root of your microSD card (`sdmc:/switch/dusklight/dusklight.nro`).
-            2. Place your Twilight Princess disc image (`.rvz` or `.iso`) in **`sdmc:/switch/dusklight/`** (auto-detected on boot).
-            3. Launch via **Atmosphère Title Takeover** (hold **R** while opening any installed title — do **not** launch in Album Applet Mode).
-
-            ---
-            ### 📋 Upstream `${{ steps.check.outputs.upstream_tag }}` Release Notes
-            ${{ steps.check.outputs.changelog }}
+          if-no-files-fou
