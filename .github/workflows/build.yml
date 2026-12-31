@@ -6,17 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: 'TwilitRealm tag or branch (blank = latest release)'
         required: false
         type: string
         default: ''
       force_release:
-        description: 'Build and publish even if release tag exists'
         required: false
         type: boolean
         default: true
       rebuild_nxvk:
-        description: 'Force rebuild of cached NXVK driver'
         required: false
         type: boolean
         default: false
@@ -43,221 +40,297 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - name: Resolve target release and clean workspace
-        id: check
-        shell: python3 {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUN_ID: ${{ github.run_id }}
-          INPUT_REF: ${{ inputs.upstream_ref }}
-          INPUT_FORCE: ${{ inputs.force_release }}
-          INPUT_REBUILD_NXVK: ${{ inputs.rebuild_nxvk }}
-        run: |
-          import datetime, json, os, pathlib, shutil, subprocess
+    - name: Resolve target release and clean workspace
+      id: check
+      shell: python3 {0}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        EVENT_NAME: ${{ github.event_name }}
+        RUN_ID: ${{ github.run_id }}
+        INPUT_REF: ${{ inputs.upstream_ref }}
+        INPUT_FORCE: ${{ inputs.force_release }}
+        INPUT_REBUILD_NXVK: ${{ inputs.rebuild_nxvk }}
+      run: |
+        import datetime as dt, json, os, pathlib as pl, shutil, subprocess as sp
+        for d in ["/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc", "/opt/hostedtoolcache/CodeQL"]:
+            sp.run(["sudo", "rm", "-rf", d], check=False)
+        for d in ["src-nx", "dawn-src", "dist", "release_out", "fork-self"]:
+            shutil.rmtree(d, ignore_errors=True)
+        gh = "https" + "://" + "github" + ".com"
+        up, nxvk, repo = os.environ["UPSTREAM_REPO"], os.environ["NXVK_REPO"], os.environ["GH_REPO"]
+        tag = os.environ.get("INPUT_REF", "").strip() or sp.check_output(["gh", "api", f"repos/{up}/releases/latest", "--jq", ".tag_name"], text=True).strip()
+        ctag = tag.replace("/", "-")
+        rtag = f"nx-{ctag}"
+        rp = sp.run(["gh", "api", f"repos/{repo}/releases"], capture_output=True, text=True)
+        rels = json.loads(rp.stdout) if (rp.returncode == 0 and rp.stdout.strip()) else []
+        ex = sum(1 for r in rels if r.get("tag_name", "") == rtag or r.get("tag_name", "").startswith(f"{rtag}-"))
+        out = pl.Path(os.environ["GITHUB_OUTPUT"])
+        if ex > 0 and os.environ.get("INPUT_FORCE", "true").lower() != "true" and os.environ.get("EVENT_NAME") == "schedule":
+            out.write_text("go=false\n", encoding="utf-8")
+            raise SystemExit(0)
+        if ex > 0:
+            rtag = f"{rtag}-{dt.datetime.now(dt.timezone.utc):%Y%m%d}"
+        sha = sp.check_output(["git", "ls-remote", f"{gh}/{nxvk}.git", "HEAD"], text=True).split()[0]
+        np = sp.run(["gh", "api", f"repos/{up}/releases/tags/{tag}", "--jq", ".body"], capture_output=True, text=True)
+        pl.Path("NOTES.txt").write_text(np.stdout[:3500] if (np.returncode == 0 and np.stdout.strip()) else f"Synced {tag}", encoding="utf-8")
+        uc = "false" if os.environ.get("INPUT_REBUILD_NXVK", "false").lower() == "true" else "true"
+        pfx = f"dusk-nx-cc-v11-{ctag}-"
+        with out.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(["go=true", f"uc={uc}", f"tag={tag}", f"rtag={rtag}", f"title=Dusklight-NX {tag} (Nintendo Switch Build)", f"sha={sha}", f"pfx={pfx}", f"key={pfx}{os.environ.get('RUN_ID', '1')}", ""]))
 
-          for d in ["/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc", "/opt/hostedtoolcache/CodeQL"]:
-              subprocess.run(["sudo", "rm", "-rf", d], check=False)
-          for d in ["src-nx", "dawn-src", "dist", "release_out", "fork-self"]:
-              shutil.rmtree(d, ignore_errors=True)
+    - name: Checkout current fork workflow
+      if: steps.check.outputs.go == 'true'
+      uses: actions/checkout@v4
+      with:
+        path: fork-self
+        submodules: false
 
-          gh_base = "https" + "://" + "github" + ".com"
-          up_repo = os.environ["UPSTREAM_REPO"]
-          nxvk_repo = os.environ["NXVK_REPO"]
-          gh_repo = os.environ["GH_REPO"]
-          in_ref = os.environ.get("INPUT_REF", "").strip()
-          in_force = os.environ.get("INPUT_FORCE", "true").strip().lower()
-          in_rebuild = os.environ.get("INPUT_REBUILD_NXVK", "false").strip().lower()
+    - name: Restore cached NXVK bundle
+      if: steps.check.outputs.go == 'true' && steps.check.outputs.uc == 'true'
+      uses: actions/cache@v4
+      with:
+        path: nxvk-bundle
+        key: nxvk-switch-v3-${{ steps.check.outputs.sha }}
+        restore-keys: |
+          nxvk-switch-v3-
+          nxvk-switch-v2-
 
-          up_tag = in_ref or subprocess.check_output(
-              ["gh", "api", f"repos/{up_repo}/releases/latest", "--jq", ".tag_name"], text=True
-          ).strip()
+    - name: Prepare Switch source, NXVK v3, and Dawn
+      if: steps.check.outputs.go == 'true'
+      shell: python3 {0}
+      env:
+        UP_TAG: ${{ steps.check.outputs.tag }}
+      run: |
+        import fnmatch, glob, os, pathlib as pl, re, shutil, subprocess as sp
+        gh = "https" + "://" + "github" + ".com"
+        ws = pl.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        up_repo, up_tag = os.environ["UPSTREAM_REPO"], os.environ["UP_TAG"]
+        ds, nl = chr(36), chr(10)
+        def run(cmd, cwd=None, check=True):
+            print(">>", " ".join(str(c) for c in cmd), flush=True)
+            return sp.run(cmd, cwd=cwd, check=check, text=True)
+        shutil.copyfile("fork-self/.github/workflows/build.yml", "/tmp/keep.yml")
+        run(["git", "config", "--global", "protocol.file.allow", "always"])
+        run(["git", "clone", f"{gh}/{os.environ['NX_PORT_REPO']}.git", "src-nx"])
+        repo = (ws / "src-nx").resolve()
+        run(["git", "remote", "add", "upstream", f"{gh}/{up_repo}.git"], cwd=repo)
+        run(["git", "fetch", "upstream", "--tags", "--force", "--prune"], cwd=repo)
+        run(["git", "fetch", "upstream", "main", "--force"], cwd=repo)
+        has_t = run(["git", "rev-parse", f"refs/tags/{up_tag}"], cwd=repo, check=False).returncode == 0
+        if not has_t:
+            run(["git", "fetch", "upstream", up_tag, "--force"], cwd=repo)
+        if run(["git", "merge", "--no-commit", "--no-ff", "-X", "patience", f"refs/tags/{up_tag}" if has_t else "FETCH_HEAD"], cwd=repo, check=False).returncode != 0:
+            run(["git", "reset", "-q", "HEAD", "--", "extern/aurora", "extern/borealis", "mods"], cwd=repo, check=False)
+            ours = ["platforms/*", "cmake/*", ".gitmodules", "CMakePresets.json", "README.md", ".gitignore"]
+            for f in [x.strip() for x in sp.check_output(["git", "diff", "--name-only", "--diff-filter=U"], cwd=repo, text=True).splitlines() if x.strip()]:
+                if any(fnmatch.fnmatch(f, p) for p in ours):
+                    run(["git", "checkout", "--ours", "--", f], cwd=repo)
+                    run(["git", "add", "--", f], cwd=repo)
+                else:
+                    raise SystemExit(f"Conflict: {f}")
+        for rel in ["platforms/switch/source/switch_disc_image.cpp", "platforms/switch/source/borealis_io_switch.cpp"]:
+            p = repo / rel
+            if p.exists():
+                t = "#include <stdio.h>" + nl + "#include <sys/types.h>" + nl + p.read_text("utf-8")
+                for a, b in [("std::fseek(file, static_cast<long>(offset), SEEK_SET)", "fseeko(file, static_cast<off_t>(offset), SEEK_SET)"), ("const long current = std::ftell(file);", "const off_t current = ftello(file);"), ("std::fseek(file, 0, SEEK_END)", "fseeko(file, 0, SEEK_END)"), ("const long end = std::ftell(file);", "const off_t end = ftello(file);"), ("std::fseek(file, current, SEEK_SET);", "fseeko(file, current, SEEK_SET);")]:
+                    t = t.replace(a, b)
+                p.write_text(t, "utf-8")
+        # --- HALFWAY MARKER ---
+        dvd = repo / "platforms/switch/source/aurora_dvd_switch.cpp"
+        if dvd.exists():
+            t = re.sub(r"std::vector<u8>\s+tmp\(want\);[\s\S]*?std::memcpy\(buf,\s*tmp\.data\(\),\s*want\);", "if (!isoPRead(base + pos, buf, want)) { return -1; }", dvd.read_text("utf-8"), count=1)
+            dvd.write_text(t.replace("svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x2);", "svcSetThreadCoreMask(threadGetCurHandle(), -2, 0x6);"), "utf-8")
+        for rel, msk in [("src/dusk/OSThread.cpp", "-2, 0x6);"), ("src/dusk/audio/DuskAudioSystem.cpp", "2, 0x4);")]:
+            p = repo / rel
+            if p.exists():
+                p.write_text(p.read_text("utf-8").replace("svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x2);", f"svcSetThreadCoreMask(threadGetCurHandle(), {msk}"), "utf-8")
+        mp = repo / "src/m_Do/m_Do_main.cpp"
+        if mp.exists():
+            t = mp.read_text("utf-8")
+            if "perf_apply_boost" not in t and "nvk_dispatch_fixup();" in t:
+                t = t.replace("void nxvk_env_setup();", "void nxvk_env_setup();" + nl + "void perf_apply_boost(bool b, bool bp);" + nl + "void perf_restore_stock();").replace("dusk::sw::nvk_dispatch_fixup();", "dusk::sw::nvk_dispatch_fixup();" + nl + "    dusk::sw::perf_apply_boost(true, false);").replace("nvExit();", "dusk::sw::perf_restore_stock();" + nl + "    nvExit();")
+                mp.write_text(t, "utf-8")
+        rc_p = repo / "CMakeLists.txt"
+        rc_t = rc_p.read_text("utf-8")
+        if "NOT DUSK_PLATFORM_SWITCH" not in rc_t.split("install_bundled_mods")[0][-80:]:
+            rc_t = rc_t.replace("install_bundled_mods()", "if (NOT DUSK_PLATFORM_SWITCH)" + nl + "    install_bundled_mods()" + nl + "endif ()")
+            rc_p.write_text(rc_t, "utf-8")
+        swc = repo / "platforms/switch/CMakeLists.txt"
+        if swc.exists() and ("cxx_std_23" in rc_t or "CXX_STANDARD 23" in rc_t):
+            swc.write_text(swc.read_text("utf-8").replace("cxx_std_20", "cxx_std_23"), "utf-8")
+        (repo / "cmake/ApplyDawnSwitchPatch.cmake").write_text("function(dusk_switch_apply_dawn_patch _d)" + nl + "endfunction()" + nl, "utf-8")
+        for cm in ["platforms/switch/cmake/ApplyDawnDepsPatch.cmake", "platforms/switch/cmake/ApplyTracyPatch.cmake"]:
+            cp = repo / cm
+            if cp.exists():
+                cp.write_text(cp.read_text("utf-8").replace("--batch", "--batch --fuzz=3"), "utf-8")
+        tc = repo / "platforms/switch/cmake/DevkitA64Libnx.cmake"
+        if tc.exists():
+            gx = f"{ds}<{ds}<COMPILE_LANGUAGE:CXX>:-Wno-changes-meaning;-Wno-template-id-cdtor;-Wno-elaborated-enum-base>"
+            tc.write_text(tc.read_text("utf-8") + nl.join(["", "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)", "add_compile_definitions(_GNU_SOURCE=1)", "add_compile_options(-Wno-error -Wno-deprecated-declarations)", f'add_compile_options("{gx}")', ""]), "utf-8")
+        fnx = repo / "platforms/switch/cmake/FindNXVK.cmake"
+        if fnx.exists():
+            grp = f"-Wl,--start-group;{ds}{{NXVK_SUPPORT_LIB}};/opt/devkitpro/portlibs/switch/lib/libexpat.a;/opt/devkitpro/portlibs/switch/lib/libz.a;-Wl,--end-group"
+            fnx.write_text(re.sub(r'INTERFACE_LINK_LIBRARIES\s+"[^"]*NXVK_SUPPORT_LIB[^"]*"', f'INTERFACE_LINK_LIBRARIES "{grp}"', fnx.read_text("utf-8")), "utf-8")
+        run(["git", "rm", "-rf", "--ignore-unmatch", ".github/workflows"], cwd=repo, check=False)
+        wf = repo / ".github/workflows"
+        shutil.rmtree(wf, ignore_errors=True)
+        wf.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile("/tmp/keep.yml", wf / "build.yml")
+        gm = repo / ".gitmodules"
+        if gm.exists():
+            gm.write_text(gm.read_text("utf-8").replace("git@github" + ".com:", f"{gh}/"), "utf-8")
+        run(["git", "add", "-u"], cwd=repo)
+        run(["git", "add", ".github/workflows/build.yml"], cwd=repo)
+        run(["git", "commit", "-m", f"chore(switch): sync {up_repo} {up_tag}"], cwd=repo, check=False)
+        run(["git", "submodule", "sync", "--recursive"], cwd=repo)
+        run(["git", "submodule", "update", "--init", "--recursive", "--jobs", "4", "extern/aurora", "extern/borealis"], cwd=repo)
+        bnd = ws / "nxvk-bundle"
+        mk = bnd / "v3_runtime_wsi.ok"
+        if not (mk.exists() and (bnd / "portlibs/lib/libnvk.a").exists() and (bnd / "portlibs/lib/libnvk_support.a").exists()):
+            shutil.rmtree("/tmp/nxvk", ignore_errors=True)
+            run(["git", "clone", "--depth", "1", f"{gh}/{os.environ['NXVK_REPO']}.git", "/tmp/nxvk"])
+            run(["docker", "build", "-t", "nxvk", "switch/docker"], cwd="/tmp/nxvk")
+            pl.Path("/tmp/nxvk/m.mri").write_text(nl.join(["open switch/build/pkg/lib/libnvk_support.a", "addlib switch/build/cross/src/vulkan/runtime/libvulkan_runtime.a", "addlib switch/build/cross/src/vulkan/wsi/libvulkan_wsi.a", "save", "end", ""]), "utf-8")
+            run(["docker", "run", "--rm", "-v", "/tmp/nxvk:/work", "-w", "/work", "nxvk", "bash", "-lc", "make CONTAINER= package && cp -r switch/docker/cross-include/. /opt/switch-cross-include/ 2>/dev/null || true; export PATH=/work/switch/build/native-tools/bin:/usr/local/bin:/usr/bin:/bin; ninja -C switch/build/cross src/vulkan/runtime/libvulkan_runtime.a src/vulkan/wsi/libvulkan_wsi.a && /opt/devkitpro/devkitA64/bin/aarch64-none-elf-ar -M < /work/m.mri"])
+            run(["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/tmp/nxvk"])
+            shutil.rmtree(bnd, ignore_errors=True)
+            for s in ["portlibs/lib", "portlibs/include", "generated/src/vulkan/util", "generated/src/vulkan/runtime", "generated/src/vulkan/wsi"]:
+                (bnd / s).mkdir(parents=True, exist_ok=True)
+            shutil.copytree("/tmp/nxvk/switch/build/pkg/lib", bnd / "portlibs/lib", dirs_exist_ok=True)
+            shutil.copytree("/tmp/nxvk/include/vulkan", bnd / "portlibs/include/vulkan", dirs_exist_ok=True)
+            shutil.copytree("/tmp/nxvk/include/vk_video", bnd / "portlibs/include/vk_video", dirs_exist_ok=True)
+            for c in ["util", "runtime", "wsi"]:
+                for h in glob.glob(f"/tmp/nxvk/switch/build/cross/src/vulkan/{c}/*.h"):
+                    shutil.copy2(h, bnd / f"generated/src/vulkan/{c}")
+            mk.write_text("ok\n", "utf-8")
+            run(["sudo", "rm", "-rf", "/tmp/nxvk"], check=False)
+        dref = re.search(r'AURORA_DAWN_REF\s+"?([0-9a-fA-F]{40})"?', (repo / "extern/aurora/cmake/AuroraDependencyVersions.cmake").read_text("utf-8")).group(1)
+        dawn = ws / "dawn-src"
+        dawn.mkdir(parents=True, exist_ok=True)
+        run(["git", "init"], cwd=dawn)
+        run(["git", "fetch", "--depth", "1", f"{gh}/encounter/dawn.git", dref], cwd=dawn)
+        run(["git", "checkout", "-f", "FETCH_HEAD"], cwd=dawn)
+        run(["python3", "tools/fetch_dawn_dependencies" + ".py"], cwd=dawn)
+        pbs = (repo / "platforms/switch/patches/dawn-switch.patch").read_text("utf-8").split("diff --git ")
+        pl.Path("/tmp/dt.patch").write_text("".join("diff --git " + b for b in pbs[-5:] if "BackendVk.cpp" not in b) + nl, "utf-8")
+        run(["patch", "-p1", "--forward", "--batch", "--fuzz=3", "-i", "/tmp/dt.patch"], cwd=dawn)
+        bvk = dawn / "src/dawn/native/vulkan/BackendVk.cpp"
+        bt = bvk.read_text("utf-8")
+        if 'kVulkanLibName[] = "";' not in bt:
+            bt = bt.replace('#elif DAWN_PLATFORM_IS(FUCHSIA)\nconstexpr char kVulkanLibName[] = "libvulkan.so";', '#elif DAWN_PLATFORM_IS(FUCHSIA)\nconstexpr char kVulkanLibName[] = "libvulkan.so";\n#elif DAWN_PLATFORM_IS(SWITCH)\nconstexpr char kVulkanLibName[] = "";')
+        pos = bt.find("case ICD::None:")
+        if pos != -1 and "SWITCH" not in bt[max(0, pos - 200):pos + 300]:
+            bt = re.sub(r"(case\s+ICD::None\s*:\s*\{[^}]*LoadVulkan\s*\([^)]*\)[^}]*\})", r"#if DAWN_PLATFORM_IS(SWITCH)\n        case ICD::None: { break; }\n#else\n        \1\n#endif", bt, count=1)
+        bvk.write_text(bt, "utf-8")
 
-          stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
-          clean_tag = up_tag.replace("/", "-")
-          rel_tag = f"nx-{clean_tag}"
+    - name: Restore ccache
+      if: steps.check.outputs.go == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ccache-dir
+        key: ${{ steps.check.outputs.key }}
+        restore-keys: |
+          ${{ steps.check.outputs.pfx }}
 
-          rel_p = subprocess.run(["gh", "api", f"repos/{gh_repo}/releases"], capture_output=True, text=True)
-          existing = 0
-          if rel_p.returncode == 0 and rel_p.stdout.strip():
-              existing = sum(
-                  1 for r in json.loads(rel_p.stdout)
-                  if r.get("tag_name", "") == rel_tag or r.get("tag_name", "").startswith(f"{rel_tag}-")
-              )
+    - name: Compile in devkitA64, package NRO, and update main
+      if: steps.check.outputs.go == 'true'
+      shell: python3 {0}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        UP_TAG: ${{ steps.check.outputs.tag }}
+        REL_TAG: ${{ steps.check.outputs.rtag }}
+      run: |
+        import hashlib, os, pathlib as pl, shutil, subprocess as sp, textwrap, zipfile
+        ws = pl.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        (ws / "ccache-dir").mkdir(parents=True, exist_ok=True)
+        emd = ws / "err.md"
+        emd.unlink(missing_ok=True)
+        sname = "dkp_run" + ".py"
+        code = r'''
+        import collections, os, pathlib as pl, shutil, subprocess as sp
+        uid, gid = os.environ["HOST_UID"], os.environ["HOST_GID"]
+        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        gh, nl, fc = "https" + "://" + "github" + ".com", chr(10), chr(96) * 3
+        def rc_run(cmd, cwd=None):
+            print(">>", " ".join(str(c) for c in cmd), flush=True)
+            tl, er = collections.deque(maxlen=120), []
+            p = sp.Popen(cmd, cwd=cwd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace")
+            for ln in p.stdout:
+                print(ln, end="", flush=True)
+                tl.append(ln)
+                if any(k in ln.lower() for k in ["error:", "fatal error:", "cmake error", "failed:", "undefined reference"]) and len(er) < 90:
+                    er.append(ln)
+            if p.wait() != 0:
+                msg = nl.join(["## Build Error Summary", "Cmd: " + " ".join(str(c) for c in cmd), fc + "text", "".join(er[-60:]).rstrip() or "(see tail)", fc, "### Last 120 Lines", fc + "text", "".join(tl).rstrip(), fc, ""])
+                pl.Path("/work/err.md").write_text(msg, "utf-8")
+                print(msg, flush=True)
+                raise SystemExit(1)
+        try:
+            os.environ["PATH"] = "/usr/local/bin:/opt/devkitpro/portlibs/switch/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:" + os.environ.get("PATH", "")
+            rc_run(["git", "config", "--global", "--add", "safe." + "directory", "*"])
+            rc_run(["apt-get", "update"])
+            rc_run(["apt-get", "install", "-y", "--no-install-recommends", "patch", "cmake", "ninja-build", "python3", "python3-jinja2", "python3-markupsafe", "python3-yaml", "build-essential", "g++", "pkg-config", "git", "curl", "ca-certificates", "xz-utils", "bzip2", "ccache"])
+            rc_run(["dkp-pacman", "-Syu", "--noconfirm"])
+            av = set(sp.check_output(["dkp-pacman", "-Slq"], text=True).splitlines())
+            want = ["switch-dev", "switch-zlib", "switch-bzip2", "switch-liblzma", "switch-xz", "switch-zstd", "switch-expat", "switch-libexpat", "switch-freetype", "switch-harfbuzz", "switch-libpng", "switch-mesa", "switch-curl", "switch-sqlite"]
+            rc_run(["dkp-pacman", "-S", "--noconfirm", "--needed"] + [p for p in want if p in av])
+            tc, prt, jb = "/work/src-nx/platforms/switch/cmake/DevkitA64Libnx.cmake", pl.Path("/opt/devkitpro/portlibs/switch"), str(os.cpu_count() or 4)
+            for la, sl, sb, fl in [
+                ("libzstd.a", "facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz", "build/cmake", ["-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_STATIC=ON", "-DZSTD_BUILD_TESTS=OFF"]),
+                ("liblzma.a", "tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz", "", ["-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DXZ_TOOL_XZ=OFF", "-DXZ_TOOL_XZDEC=OFF", "-DXZ_TOOL_LZMADEC=OFF", "-DXZ_TOOL_LZMAINFO=OFF"]),
+                ("libexpat.a", "libexpat/libexpat/releases/download/R_2_6_4/expat-2.6.4.tar.gz", "expat", ["-DEXPAT_SHARED_LIBS=OFF", "-DEXPAT_BUILD_TOOLS=OFF", "-DEXPAT_BUILD_EXAMPLES=OFF", "-DEXPAT_BUILD_TESTS=OFF", "-DEXPAT_BUILD_DOCS=OFF"])
+            ]:
+                if not (prt / "lib" / la).exists():
+                    shutil.rmtree("/tmp/ps", ignore_errors=True); shutil.rmtree("/tmp/pb", ignore_errors=True); pl.Path("/tmp/ps").mkdir(parents=True, exist_ok=True)
+                    rc_run(["curl", "-fsSL", f"{gh}/{sl}", "-o", "/tmp/p.tgz"])
+                    rc_run(["tar", "-xzf", "/tmp/p.tgz", "-C", "/tmp/ps", "--strip-components=1"])
+                    rc_run(["cmake", "-G", "Ninja", "-S", f"/tmp/ps/{sb}" if sb else "/tmp/ps", "-B", "/tmp/pb", f"-DCMAKE_TOOLCHAIN_FILE={tc}", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prt}", "-DCMAKE_INSTALL_LIBDIR=lib"] + fl)
+                    rc_run(["cmake", "--build", "/tmp/pb", "--parallel", jb]); rc_run(["cmake", "--install", "/tmp/pb"])
+            shutil.copytree("/work/nxvk-bundle/portlibs/lib", prt / "lib", dirs_exist_ok=True)
+            shutil.copytree("/work/nxvk-bundle/portlibs/include", prt / "include", dirs_exist_ok=True)
+            rc_run(["cmake", "--preset", "switch-devkitA64-release", "-DAURORA_DAWN_PROVIDER=vendor", "-DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src", "-DNXVK_GENERATED_DIR=/work/nxvk-bundle/generated", "-DDUSK_ENABLE_PROFILER=OFF", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF", "-DDAWN_WERROR=OFF", "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"], cwd="/work/src-nx")
+            rc_run(["cmake", "--build", "--preset", "switch-devkitA64-release", "--parallel", jb], cwd="/work/src-nx")
+        finally:
+            for d in ["/work/ccache-dir", "/work/src-nx", "/work/dawn-src"]:
+                sp.run(["chown", "-R", f"{uid}:{gid}", d], check=False)
+        '''
+        (ws / sname).write_text(textwrap.dedent(code), "utf-8")
+        rc = sp.run(["docker", "run", "--rm", "-v", f"{ws}:/work", "-w", "/work/src-nx", "-e", "DEVKITPRO=/opt/devkitpro", "-e", "DEVKITA64=/opt/devkitpro/devkitA64", "-e", "CCACHE_DIR=/work/ccache-dir", "-e", "CCACHE_MAXSIZE=3G", "-e", f"HOST_UID={os.getuid()}", "-e", f"HOST_GID={os.getgid()}", "devkitpro/devkita64:latest", "python3", f"/work/{sname}"]).returncode
+        if rc != 0:
+            sf = os.environ.get("GITHUB_STEP_SUMMARY", "")
+            if sf and emd.exists():
+                with open(sf, "a", encoding="utf-8") as f:
+                    f.write(emd.read_text("utf-8"))
+            raise SystemExit(rc)
+        nros = list(pl.Path("src-nx/build/switch-devkitA64-release").rglob("*.nro"))
+        if not nros:
+            raise SystemExit("dusklight.nro missing!")
+        out_d, sw_d = pl.Path("release_out"), pl.Path("dist/switch/dusklight")
+        out_d.mkdir(parents=True, exist_ok=True); sw_d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(nros[0], sw_d / "dusklight.nro"); shutil.copy2(nros[0], out_d / "dusklight.nro")
+        nl, bt, rtag, utag = chr(10), chr(96), os.environ["REL_TAG"], os.environ["UP_TAG"]
+        (sw_d / "README_SWITCH.txt").write_text(f"Dusklight-NX ({rtag}){nl}Extract switch/ to SD root, place .rvz/.iso in sdmc:/switch/dusklight/, launch via Atmosphere Title Takeover.{nl}", "utf-8")
+        zf_p = out_d / (f"Dusklight-NX-{rtag}-Switch" + ".zip")
+        with zipfile.ZipFile(zf_p, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fp in pl.Path("dist/switch").rglob("*"):
+                if fp.is_file():
+                    zf.write(fp, fp.relative_to("dist"))
+        (out_d / "SHA256SUMS.txt").write_text(nl.join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in [zf_p, out_d / "dusklight.nro"]) + nl, "utf-8")
+        pl.Path("RELEASE_BODY.md").write_text(nl.join([f"## Dusklight-NX {utag} (Nintendo Switch)", f"- Base: {bt}{os.environ['UPSTREAM_REPO']}@{utag}{bt} + {bt}{os.environ['NX_PORT_REPO']}{bt}", "- Audit Fixes: 64-bit Wii ISO I/O, zero-copy DVD, Tegra X1 core rebalance, Horizon APM boost", "", "---", pl.Path("NOTES.txt").read_text("utf-8")]), "utf-8")
+        auth = "https" + "://" + "x-access-token:" + os.environ["GH_TOKEN"] + "@github" + ".com/" + os.environ["GH_REPO"] + ".git"
+        sp.run(["git", "remote", "add", "origin", auth], cwd="src-nx", check=True)
+        sp.run(["git", "push", "--force", "origin", "HEAD:refs/heads/main"], cwd="src-nx", check=True)
+        sp.run(["git", "tag", "-fa", rtag, "-m", f"Dusklight-NX {utag}"], cwd="src-nx", check=True)
+        sp.run(["git", "push", "--force", "origin", f"refs/tags/{rtag}"], cwd="src-nx", check=True)
 
-          out_f = os.environ["GITHUB_OUTPUT"]
-          if existing > 0 and in_force != "true" and os.environ.get("EVENT_NAME") == "schedule":
-              pathlib.Path(out_f).write_text("should_build=false\n", encoding="utf-8")
-              raise SystemExit(0)
-
-          if existing > 0:
-              rel_tag = f"nx-{clean_tag}-{stamp}"
-
-          nxvk_sha = subprocess.check_output(
-              ["git", "ls-remote", f"{gh_base}/{nxvk_repo}.git", "HEAD"], text=True
-          ).split()[0]
-
-          notes_p = subprocess.run(
-              ["gh", "api", f"repos/{up_repo}/releases/tags/{up_tag}", "--jq", ".body"],
-              capture_output=True, text=True
-          )
-          notes = notes_p.stdout[:3500] if (notes_p.returncode == 0 and notes_p.stdout.strip()) else f"Synced {up_tag}"
-          pathlib.Path("UPSTREAM_NOTES.txt").write_text(notes, encoding="utf-8")
-
-          use_cache = "false" if in_rebuild == "true" else "true"
-          prefix = f"dusklight-nx-ccache-v10-{clean_tag}-"
-          lines = [
-              "should_build=true",
-              f"use_nxvk_cache={use_cache}",
-              f"upstream_tag={up_tag}",
-              f"release_tag={rel_tag}",
-              f"release_title=Dusklight-NX {up_tag} (Nintendo Switch Build)",
-              f"nxvk_sha={nxvk_sha}",
-              f"ccache_prefix={prefix}",
-              f"ccache_key={prefix}{os.environ.get('RUN_ID', '1')}",
-              ""
-          ]
-          with open(out_f, "a", encoding="utf-8") as fh:
-              fh.write("\n".join(lines))
-
-      - name: Checkout current fork workflow
-        if: steps.check.outputs.should_build == 'true'
-        uses: actions/checkout@v4
-        with:
-          path: fork-self
-          submodules: false
-
-      - name: Merge TwilitRealm release and apply Switch audit fixes
-        if: steps.check.outputs.should_build == 'true'
-        shell: python3 {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
-        run: |
-          import fnmatch, os, pathlib, re, shutil, subprocess
-
-          gh_base = "https" + "://" + "github" + ".com"
-          nx_repo = os.environ["NX_PORT_REPO"]
-          up_repo = os.environ["UPSTREAM_REPO"]
-          up_tag = os.environ["UPSTREAM_TAG"]
-          ds, nl = chr(36), chr(10)
-
-          def run(cmd, cwd=None, check=True):
-              print(">>", " ".join(str(c) for c in cmd), flush=True)
-              return subprocess.run(cmd, cwd=cwd, check=check, text=True)
-
-          shutil.copyfile("fork-self/.github/workflows/build.yml", "/tmp/keep_build.yml")
-          run(["git", "config", "--global", "protocol.file.allow", "always"])
-          run(["git", "clone", f"{gh_base}/{nx_repo}.git", "src-nx"])
-          repo = pathlib.Path("src-nx").resolve()
-
-          run(["git", "remote", "add", "upstream", f"{gh_base}/{up_repo}.git"], cwd=repo)
-          run(["git", "fetch", "upstream", "--tags", "--force", "--prune"], cwd=repo)
-          run(["git", "fetch", "upstream", "main", "--force"], cwd=repo)
-
-          has_tag = run(["git", "rev-parse", f"refs/tags/{up_tag}"], cwd=repo, check=False).returncode == 0
-          if not has_tag:
-              run(["git", "fetch", "upstream", up_tag, "--force"], cwd=repo)
-          merge_ref = f"refs/tags/{up_tag}" if has_tag else "FETCH_HEAD"
-
-          if run(["git", "merge", "--no-commit", "--no-ff", "-X", "patience", merge_ref], cwd=repo, check=False).returncode != 0:
-              run(["git", "reset", "-q", "HEAD", "--", "extern/aurora", "extern/borealis", "mods"], cwd=repo, check=False)
-              unmerged = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], cwd=repo, text=True).splitlines()
-              ours = ["platforms/*", "cmake/*", ".gitmodules", "CMakePresets.json", "README.md", ".gitignore"]
-              hard = []
-              for f in [x.strip() for x in unmerged if x.strip()]:
-                  if any(fnmatch.fnmatch(f, p) for p in ours):
-                      run(["git", "checkout", "--ours", "--", f], cwd=repo)
-                      run(["git", "add", "--", f], cwd=repo)
-                  else:
-                      hard.append(f)
-              if hard:
-                  raise SystemExit(f"Unresolved C++ conflicts: {hard}")
-
-          for rel in ["platforms/switch/source/switch_disc_image.cpp", "platforms/switch/source/borealis_io_switch.cpp"]:
-              p = repo / rel
-              if p.exists():
-                  t = "#include <stdio.h>" + nl + "#include <sys/types.h>" + nl + p.read_text(encoding="utf-8")
-                  t = t.replace("std::fseek(file, static_cast<long>(offset), SEEK_SET)", "fseeko(file, static_cast<off_t>(offset), SEEK_SET)")
-                  t = t.replace("const long current = std::ftell(file);", "const off_t current = ftello(file);")
-                  t = t.replace("std::fseek(file, 0, SEEK_END)", "fseeko(file, 0, SEEK_END)")
-                  t = t.replace("const long end = std::ftell(file);", "const off_t end = ftello(file);")
-                  t = t.replace("std::fseek(file, current, SEEK_SET);", "fseeko(file, current, SEEK_SET);")
-                  p.write_text(t, encoding="utf-8")
-
-          dvd = repo / "platforms/switch/source/aurora_dvd_switch.cpp"
-          if dvd.exists():
-              t = dvd.read_text(encoding="utf-8")
-              old_r = nl.join([
-                  "    std::vector<u8> tmp(want);",
-                  "    if (!isoPRead(base + pos, tmp.data(), want)) {",
-                  "      return -1;",
-                  "    }",
-                  "    std::memcpy(buf, tmp.data(), want);"
-              ])
-              new_r = nl.join(["    if (!isoPRead(base + pos, buf, want)) {", "      return -1;", "    }"])
-              t = t.replace(old_r, new_r).replace("svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x2);", "svcSetThreadCoreMask(threadGetCurHandle(), -2, 0x6);")
-              dvd.write_text(t, encoding="utf-8")
-
-          ost = repo / "src/dusk/OSThread.cpp"
-          if ost.exists():
-              ost.write_text(ost.read_text(encoding="utf-8").replace("svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x2);", "svcSetThreadCoreMask(threadGetCurHandle(), -2, 0x6);"), encoding="utf-8")
-
-          aud = repo / "src/dusk/audio/DuskAudioSystem.cpp"
-          if aud.exists():
-              aud.write_text(aud.read_text(encoding="utf-8").replace("svcSetThreadCoreMask(threadGetCurHandle(), 1, 0x2);", "svcSetThreadCoreMask(threadGetCurHandle(), 2, 0x4);"), encoding="utf-8")
-
-          mp = repo / "src/m_Do/m_Do_main.cpp"
-          if mp.exists():
-              t = mp.read_text(encoding="utf-8")
-              if "perf_apply_boost" not in t and "dusk::sw::nvk_dispatch_fixup();" in t:
-                  t = t.replace("void nxvk_env_setup();", "void nxvk_env_setup();" + nl + "void perf_apply_boost(bool b, bool bp);" + nl + "void perf_restore_stock();")
-                  t = t.replace("dusk::sw::nvk_dispatch_fixup();", "dusk::sw::nvk_dispatch_fixup();" + nl + "    dusk::sw::perf_apply_boost(true, false);")
-                  t = t.replace("nvExit();", "dusk::sw::perf_restore_stock();" + nl + "    nvExit();")
-                  mp.write_text(t, encoding="utf-8")
-
-          rc_p = repo / "CMakeLists.txt"
-          rc_t = rc_p.read_text(encoding="utf-8")
-          if "NOT DUSK_PLATFORM_SWITCH" not in rc_t.split("install_bundled_mods")[0][-80:]:
-              rc_t = rc_t.replace("install_bundled_mods()", "if (NOT DUSK_PLATFORM_SWITCH)" + nl + "    install_bundled_mods()" + nl + "endif ()")
-              rc_p.write_text(rc_t, encoding="utf-8")
-
-          swc = repo / "platforms/switch/CMakeLists.txt"
-          if swc.exists() and ("cxx_std_23" in rc_t or "CXX_STANDARD 23" in rc_t):
-              swc.write_text(swc.read_text(encoding="utf-8").replace("cxx_std_20", "cxx_std_23"), encoding="utf-8")
-
-          (repo / "cmake/ApplyDawnSwitchPatch.cmake").write_text("function(dusk_switch_apply_dawn_patch _d)" + nl + "endfunction()" + nl, encoding="utf-8")
-
-          tc = repo / "platforms/switch/cmake/DevkitA64Libnx.cmake"
-          if tc.exists():
-              gx = f"{ds}<{ds}<COMPILE_LANGUAGE:CXX>:-Wno-changes-meaning;-Wno-template-id-cdtor;-Wno-elaborated-enum-base>"
-              extra = nl.join([
-                  "",
-                  "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)",
-                  "add_compile_definitions(_GNU_SOURCE=1)",
-                  "add_compile_options(-Wno-error -Wno-deprecated-declarations)",
-                  f'add_compile_options("{gx}")',
-                  ""
-              ])
-              tc.write_text(tc.read_text(encoding="utf-8") + extra, encoding="utf-8")
-
-          fnx = repo / "platforms/switch/cmake/FindNXVK.cmake"
-          if fnx.exists():
-              grp = f"-Wl,--start-group;{ds}{{NXVK_SUPPORT_LIB}};/opt/devkitpro/portlibs/switch/lib/libexpat.a;/opt/devkitpro/portlibs/switch/lib/libz.a;-Wl,--end-group"
-              fnx.write_text(re.sub(r'INTERFACE_LINK_LIBRARIES\s+"[^"]*NXVK_SUPPORT_LIB[^"]*"', f'INTERFACE_LINK_LIBRARIES "{grp}"', fnx.read_text(encoding="utf-8")), encoding="utf-8")
-
-          run(["git", "rm", "-rf", "--ignore-unmatch", ".github/workflows"], cwd=repo, check=False)
-          wf = repo / ".github/workflows"
-          shutil.rmtree(wf, ignore_errors=True)
-          wf.mkdir(parents=True, exist_ok=True)
-          shutil.copyfile("/tmp/keep_build.yml", wf / "build.yml")
-
-          gm = repo / ".gitmodules"
-          if gm.exists():
-              gm.write_text(gm.read_text(encoding="utf-8").replace("git@github" + ".com:", f"{gh_base}/"), encoding="utf-8")
-
-          run(["git", "add", "-u"], cwd=repo)
-          run(["git", "add", ".github/workflows/build.yml"], cwd=repo)
-          run(["git", "commit", "-m", f"chore(switch): sync {up_repo} {up_tag}"], cwd=repo)
-          run(["git", "submodul
+    - name: Publish GitHub Release
+      if: steps.check.outputs.go == 'true'
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.check.outputs.rtag }}
+        name: ${{ steps.check.outputs.title }}
+        body_path: RELEASE_BODY.md
+        files: release_out/*
+# === END OF WORKFLOW ===
