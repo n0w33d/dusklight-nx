@@ -75,7 +75,7 @@ jobs:
         np = sp.run(["gh", "api", f"repos/{up}/releases/tags/{tag}", "--jq", ".body"], capture_output=True, text=True)
         pl.Path("NOTES.txt").write_text(np.stdout[:3500] if (np.returncode == 0 and np.stdout.strip()) else f"Synced {tag}", encoding="utf-8")
         uc = "false" if os.environ.get("INPUT_REBUILD_NXVK", "false").lower() == "true" else "true"
-        pfx = f"dusk-nx-cc-v11-{ctag}-"
+        pfx = f"dusk-nx-cc-v12-{ctag}-"
         with out.open("a", encoding="utf-8") as fh:
             fh.write("\n".join(["go=true", f"uc={uc}", f"tag={tag}", f"rtag={rtag}", f"title=Dusklight-NX {tag} (Nintendo Switch Build)", f"sha={sha}", f"pfx={pfx}", f"key={pfx}{os.environ.get('RUN_ID', '1')}", ""]))
 
@@ -167,21 +167,19 @@ jobs:
         tc = repo / "platforms/switch/cmake/DevkitA64Libnx.cmake"
         if tc.exists():
             gx = f"{ds}<{ds}<COMPILE_LANGUAGE:CXX>:-Wno-changes-meaning;-Wno-template-id-cdtor;-Wno-elaborated-enum-base>"
-            tc.write_text(tc.read_text("utf-8") + nl.join(["", "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)", "add_compile_definitions(_GNU_SOURCE=1)", "add_compile_options(-Wno-error -Wno-deprecated-declarations)", f'add_compile_options("{gx}")', ""]), "utf-8")
+            tc.write_text(tc.read_text("utf-8") + nl.join(["", "set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)", "add_compile_definitions(_GNU_SOURCE=1)", "add_compile_options(-Wno-error -Wno-psabi -Wno-deprecated-declarations)", f'add_compile_options("{gx}")', ""]), "utf-8")
         fnx = repo / "platforms/switch/cmake/FindNXVK.cmake"
         if fnx.exists():
             grp = f"-Wl,--start-group;{ds}{{NXVK_SUPPORT_LIB}};/opt/devkitpro/portlibs/switch/lib/libexpat.a;/opt/devkitpro/portlibs/switch/lib/libz.a;-Wl,--end-group"
             fnx.write_text(re.sub(r'INTERFACE_LINK_LIBRARIES\s+"[^"]*NXVK_SUPPORT_LIB[^"]*"', f'INTERFACE_LINK_LIBRARIES "{grp}"', fnx.read_text("utf-8")), "utf-8")
         run(["git", "rm", "-rf", "--ignore-unmatch", ".github/workflows"], cwd=repo, check=False)
         wf = repo / ".github/workflows"
-        shutil.rmtree(wf, ignore_errors=True)
-        wf.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(wf, ignore_errors=True); wf.mkdir(parents=True, exist_ok=True)
         shutil.copyfile("/tmp/keep.yml", wf / "build.yml")
         gm = repo / ".gitmodules"
         if gm.exists():
             gm.write_text(gm.read_text("utf-8").replace("git@github" + ".com:", f"{gh}/"), "utf-8")
-        run(["git", "add", "-u"], cwd=repo)
-        run(["git", "add", ".github/workflows/build.yml"], cwd=repo)
+        run(["git", "add", "-u"], cwd=repo); run(["git", "add", ".github/workflows/build.yml"], cwd=repo)
         run(["git", "commit", "-m", f"chore(switch): sync {up_repo} {up_tag}"], cwd=repo, check=False)
         run(["git", "submodule", "sync", "--recursive"], cwd=repo)
         run(["git", "submodule", "update", "--init", "--recursive", "--jobs", "4", "extern/aurora", "extern/borealis"], cwd=repo)
@@ -203,8 +201,7 @@ jobs:
             for c in ["util", "runtime", "wsi"]:
                 for h in glob.glob(f"/tmp/nxvk/switch/build/cross/src/vulkan/{c}/*.h"):
                     shutil.copy2(h, bnd / f"generated/src/vulkan/{c}")
-            mk.write_text("ok\n", "utf-8")
-            run(["sudo", "rm", "-rf", "/tmp/nxvk"], check=False)
+            mk.write_text("ok\n", "utf-8"); run(["sudo", "rm", "-rf", "/tmp/nxvk"], check=False)
         dref = re.search(r'AURORA_DAWN_REF\s+"?([0-9a-fA-F]{40})"?', (repo / "extern/aurora/cmake/AuroraDependencyVersions.cmake").read_text("utf-8")).group(1)
         dawn = ws / "dawn-src"
         dawn.mkdir(parents=True, exist_ok=True)
@@ -217,36 +214,35 @@ jobs:
         run(["patch", "-p1", "--forward", "--batch", "--fuzz=3", "-i", "/tmp/dt.patch"], cwd=dawn)
         bvk = dawn / "src/dawn/native/vulkan/BackendVk.cpp"
         bt = bvk.read_text("utf-8")
-        if 'kVulkanLibName[] = "";' not in bt:
-            bt = bt.replace('#elif DAWN_PLATFORM_IS(FUCHSIA)\nconstexpr char kVulkanLibName[] = "libvulkan.so";', '#elif DAWN_PLATFORM_IS(FUCHSIA)\nconstexpr char kVulkanLibName[] = "libvulkan.so";\n#elif DAWN_PLATFORM_IS(SWITCH)\nconstexpr char kVulkanLibName[] = "";')
-        pos = bt.find("case ICD::None:")
-        if pos != -1 and "SWITCH" not in bt[max(0, pos - 200):pos + 300]:
-            bt = re.sub(r"(case\s+ICD::None\s*:\s*\{[^}]*LoadVulkan\s*\([^)]*\)[^}]*\})", r"#if DAWN_PLATFORM_IS(SWITCH)\n        case ICD::None: { break; }\n#else\n        \1\n#endif", bt, count=1)
+        for m in list(re.finditer(r"(?m)^([ \t]*DAWN_TRY\(LoadVulkan\([^\n;]*\)\);)", bt))[::-1]:
+            if "SWITCH" not in bt[max(0, m.start() - 120):m.end() + 40]:
+                bt = bt[:m.start()] + f"#if !DAWN_PLATFORM_IS(SWITCH){nl}{m.group(1)}{nl}#endif" + bt[m.end():]
         bvk.write_text(bt, "utf-8")
+        for root_d in [dawn, repo / "extern"]:
+            for cf in list(root_d.rglob("CMakeLists.txt")) + list(root_d.rglob("*.cmake")):
+                ct = cf.read_text("utf-8", errors="ignore")
+                if "-Werror" in ct:
+                    cf.write_text(re.sub(r"-Werror(=[A-Za-z0-9_-]+)?", "-Wno-error", ct), "utf-8")
 
     - name: Restore ccache
       if: steps.check.outputs.go == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ccache-dir
         key: ${{ steps.check.outputs.key }}
         restore-keys: |
           ${{ steps.check.outputs.pfx }}
+          dusk-nx-cc-
 
-    - name: Compile in devkitA64, package NRO, and update main
+    - name: Compile Dusklight-NX in devkitA64
+      id: compile
       if: steps.check.outputs.go == 'true'
       shell: python3 {0}
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        GH_REPO: ${{ github.repository }}
-        UP_TAG: ${{ steps.check.outputs.tag }}
-        REL_TAG: ${{ steps.check.outputs.rtag }}
       run: |
-        import hashlib, os, pathlib as pl, shutil, subprocess as sp, textwrap, zipfile
+        import os, pathlib as pl, subprocess as sp, textwrap
         ws = pl.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
         (ws / "ccache-dir").mkdir(parents=True, exist_ok=True)
-        emd = ws / "err.md"
-        emd.unlink(missing_ok=True)
+        emd = ws / "err.md"; emd.unlink(missing_ok=True)
         sname = "dkp_run" + ".py"
         code = r'''
         import collections, os, pathlib as pl, shutil, subprocess as sp
@@ -255,18 +251,16 @@ jobs:
         gh, nl, fc = "https" + "://" + "github" + ".com", chr(10), chr(96) * 3
         def rc_run(cmd, cwd=None):
             print(">>", " ".join(str(c) for c in cmd), flush=True)
-            tl, er = collections.deque(maxlen=120), []
+            tl, er = collections.deque(maxlen=60), []
             p = sp.Popen(cmd, cwd=cwd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace")
             for ln in p.stdout:
-                print(ln, end="", flush=True)
-                tl.append(ln)
-                if any(k in ln.lower() for k in ["error:", "fatal error:", "cmake error", "failed:", "undefined reference"]) and len(er) < 90:
+                print(ln, end="", flush=True); tl.append(ln)
+                if any(k in ln.lower() for k in ["error:", "fatal error:", "cmake error", "failed:", "undefined reference"]) and len(er) < 120:
                     er.append(ln)
             if p.wait() != 0:
-                msg = nl.join(["## Build Error Summary", "Cmd: " + " ".join(str(c) for c in cmd), fc + "text", "".join(er[-60:]).rstrip() or "(see tail)", fc, "### Last 120 Lines", fc + "text", "".join(tl).rstrip(), fc, ""])
+                msg = nl.join(["## Build Error Summary", "Cmd: " + " ".join(str(c) for c in cmd), "### Last 60 Lines", fc + "text", "".join(tl).rstrip(), fc, "### CAPTURED COMPILER ERRORS (READ BELOW)", fc + "text", "".join(er[-80:]).rstrip() or "(see tail above)", fc, ""])
                 pl.Path("/work/err.md").write_text(msg, "utf-8")
-                print(msg, flush=True)
-                raise SystemExit(1)
+                print(msg, flush=True); raise SystemExit(1)
         try:
             os.environ["PATH"] = "/usr/local/bin:/opt/devkitpro/portlibs/switch/bin:/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:" + os.environ.get("PATH", "")
             rc_run(["git", "config", "--global", "--add", "safe." + "directory", "*"])
@@ -276,7 +270,7 @@ jobs:
             av = set(sp.check_output(["dkp-pacman", "-Slq"], text=True).splitlines())
             want = ["switch-dev", "switch-zlib", "switch-bzip2", "switch-liblzma", "switch-xz", "switch-zstd", "switch-expat", "switch-libexpat", "switch-freetype", "switch-harfbuzz", "switch-libpng", "switch-mesa", "switch-curl", "switch-sqlite"]
             rc_run(["dkp-pacman", "-S", "--noconfirm", "--needed"] + [p for p in want if p in av])
-            tc, prt, jb = "/work/src-nx/platforms/switch/cmake/DevkitA64Libnx.cmake", pl.Path("/opt/devkitpro/portlibs/switch"), str(os.cpu_count() or 4)
+            tc, prt, jb = "/work/src-nx/platforms/switch/cmake/DevkitA64Libnx.cmake", pl.Path("/opt/devkitpro/portlibs/switch"), str(min(os.cpu_count() or 3, 3))
             for la, sl, sb, fl in [
                 ("libzstd.a", "facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz", "build/cmake", ["-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_STATIC=ON", "-DZSTD_BUILD_TESTS=OFF"]),
                 ("liblzma.a", "tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz", "", ["-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DXZ_TOOL_XZ=OFF", "-DXZ_TOOL_XZDEC=OFF", "-DXZ_TOOL_LZMADEC=OFF", "-DXZ_TOOL_LZMAINFO=OFF"]),
@@ -284,13 +278,12 @@ jobs:
             ]:
                 if not (prt / "lib" / la).exists():
                     shutil.rmtree("/tmp/ps", ignore_errors=True); shutil.rmtree("/tmp/pb", ignore_errors=True); pl.Path("/tmp/ps").mkdir(parents=True, exist_ok=True)
-                    rc_run(["curl", "-fsSL", f"{gh}/{sl}", "-o", "/tmp/p.tgz"])
-                    rc_run(["tar", "-xzf", "/tmp/p.tgz", "-C", "/tmp/ps", "--strip-components=1"])
+                    rc_run(["curl", "-fsSL", f"{gh}/{sl}", "-o", "/tmp/p.tgz"]); rc_run(["tar", "-xzf", "/tmp/p.tgz", "-C", "/tmp/ps", "--strip-components=1"])
                     rc_run(["cmake", "-G", "Ninja", "-S", f"/tmp/ps/{sb}" if sb else "/tmp/ps", "-B", "/tmp/pb", f"-DCMAKE_TOOLCHAIN_FILE={tc}", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prt}", "-DCMAKE_INSTALL_LIBDIR=lib"] + fl)
                     rc_run(["cmake", "--build", "/tmp/pb", "--parallel", jb]); rc_run(["cmake", "--install", "/tmp/pb"])
             shutil.copytree("/work/nxvk-bundle/portlibs/lib", prt / "lib", dirs_exist_ok=True)
             shutil.copytree("/work/nxvk-bundle/portlibs/include", prt / "include", dirs_exist_ok=True)
-            rc_run(["cmake", "--preset", "switch-devkitA64-release", "-DAURORA_DAWN_PROVIDER=vendor", "-DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src", "-DNXVK_GENERATED_DIR=/work/nxvk-bundle/generated", "-DDUSK_ENABLE_PROFILER=OFF", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF", "-DDAWN_WERROR=OFF", "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"], cwd="/work/src-nx")
+            rc_run(["cmake", "--preset", "switch-devkitA64-release", "-DAURORA_DAWN_PROVIDER=vendor", "-DFETCHCONTENT_SOURCE_DIR_DAWN=/work/dawn-src", "-DNXVK_GENERATED_DIR=/work/nxvk-bundle/generated", "-DDUSK_ENABLE_PROFILER=OFF", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", "-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF", "-DDAWN_WERROR=OFF", "-DTINT_WERROR=OFF", "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"], cwd="/work/src-nx")
             rc_run(["cmake", "--build", "--preset", "switch-devkitA64-release", "--parallel", jb], cwd="/work/src-nx")
         finally:
             for d in ["/work/ccache-dir", "/work/src-nx", "/work/dawn-src"]:
@@ -304,6 +297,24 @@ jobs:
                 with open(sf, "a", encoding="utf-8") as f:
                     f.write(emd.read_text("utf-8"))
             raise SystemExit(rc)
+
+    - name: Save ccache even on partial build
+      if: always() && steps.check.outputs.go == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ccache-dir
+        key: ${{ steps.check.outputs.key }}
+
+    - name: Package NRO and update main
+      if: steps.check.outputs.go == 'true'
+      shell: python3 {0}
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+        UP_TAG: ${{ steps.check.outputs.tag }}
+        REL_TAG: ${{ steps.check.outputs.rtag }}
+      run: |
+        import hashlib, os, pathlib as pl, shutil, subprocess as sp, zipfile
         nros = list(pl.Path("src-nx/build/switch-devkitA64-release").rglob("*.nro"))
         if not nros:
             raise SystemExit("dusklight.nro missing!")
